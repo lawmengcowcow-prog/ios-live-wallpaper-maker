@@ -1,0 +1,112 @@
+import CoreGraphics
+import Foundation
+
+/// 輸出桌布的目標直向解析度規格
+enum TargetAspectPreset: String, CaseIterable, Identifiable {
+    case modernFullScreen = "modern_9_19_5"
+    case standardPortrait = "standard_9_16"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .modernFullScreen:
+            return "全螢幕 iPhone (1080×2340 / 9:19.5)"
+        case .standardPortrait:
+            return "標準直向 (1080×1920 / 9:16)"
+        }
+    }
+
+    var renderSize: CGSize {
+        switch self {
+        case .modernFullScreen:
+            return CGSize(width: 1080, height: 2340)
+        case .standardPortrait:
+            return CGSize(width: 1080, height: 1920)
+        }
+    }
+}
+
+/// 畫面縮放與裁切模式
+enum ScaleFitMode: String, CaseIterable, Identifiable {
+    case aspectFill = "fill"
+    case aspectFit = "fit"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .aspectFill:
+            return "填滿無黑邊（推薦，避免動態失效）"
+        case .aspectFit:
+            return "完整保留畫面（上下或左右補黑邊）"
+        }
+    }
+}
+
+/// Live Photo 鎖定畫面靜態封面幀（still-image-time）錨點位置
+enum KeyFrameAnchor: String, CaseIterable, Identifiable {
+    case end = "end"
+    case middle = "middle"
+    case start = "start"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .end:
+            return "結尾定格（推薦：喚醒播完自然停在末幀）"
+        case .middle:
+            return "中段定格（50% 處）"
+        case .start:
+            return "開頭定格（起始處）"
+        }
+    }
+
+    var normalizedPosition: Double {
+        switch self {
+        case .end:
+            return 0.92
+        case .middle:
+            return 0.50
+        case .start:
+            return 0.05
+        }
+    }
+}
+
+/// 轉換流程統一錯誤定義
+enum WallpaperMakerError: LocalizedError {
+    case noVideoTrack
+    case videoTooShortForLivePhoto(Double)
+    case compositionSetupFailed
+    case frameExtractionFailed
+    case imageEncodingFailed
+    case metadataCreationFailed
+    case exportWriterFailed(String)
+    case photoLibraryPermissionDenied
+    case securityScopedAccessFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .noVideoTrack:
+            return "找不到有效的視訊軌道，請確認影片格式是否正常。"
+        case .videoTooShortForLivePhoto(let seconds):
+            return String(format: "影片長度僅 %.2f 秒。iOS 鎖定畫面動態 Live Photo 強制要求至少 1.5 秒，否則會顯示「無法使用動態效果」。", seconds)
+        case .compositionSetupFailed:
+            return "建立視訊合成軌道失敗。"
+        case .frameExtractionFailed:
+            return "擷取高畫質靜態關鍵影格失敗。"
+        case .imageEncodingFailed:
+            return "編碼靜態影像或寫入 Apple MakerNote Metadata 失敗。"
+        case .metadataCreationFailed:
+            return "建立 QuickTime still-image-time 時間軸格式描述失敗。"
+        case .exportWriterFailed(let detail):
+            return "封裝動態影片失敗：\(detail)"
+        case .photoLibraryPermissionDenied:
+            return "未取得「照片」寫入權限。請至 iOS「設定 > 隱私權與安全性 > 照片」允許本 App 存取照片。"
+        case .securityScopedAccessFailed:
+            return "無法讀取所選取的外部檔案權限。"
+        }
+    }
+}

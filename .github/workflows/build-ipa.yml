@@ -1,0 +1,72 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+jobs:
+  build-unsigned-ipa:
+    name: Build Unsigned IPA (macOS)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Ensure Xcode & XcodeGen Available
+        run: |
+          xcodebuild -version
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode Project via XcodeGen
+        run: xcodegen generate
+
+      - name: Build Unsigned Release .app
+        run: |
+          xcodebuild clean build \
+            -project LiveWallpaperMaker.xcodeproj \
+            -scheme LiveWallpaperMaker \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Package Unsigned .ipa
+        run: |
+          APP_PATH="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/LiveWallpaperMaker.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "Fallback searching for LiveWallpaperMaker.app..."
+            APP_PATH=$(find "$RUNNER_TEMP/DerivedData" -name "LiveWallpaperMaker.app" -type d | head -n 1)
+          fi
+
+          if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
+            echo "Error: Compiled LiveWallpaperMaker.app not found!"
+            exit 1
+          fi
+
+          echo "Packaging from: $APP_PATH"
+          rm -rf "$RUNNER_TEMP/Payload" "$GITHUB_WORKSPACE/output"
+          mkdir -p "$RUNNER_TEMP/Payload" "$GITHUB_WORKSPACE/output"
+          cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
+
+          cd "$RUNNER_TEMP"
+          zip -qry "$GITHUB_WORKSPACE/output/LiveWallpaperMaker-unsigned.ipa" Payload
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveWallpaperMaker-unsigned-ipa
+          path: output/LiveWallpaperMaker-unsigned.ipa
+          retention-days: 30
