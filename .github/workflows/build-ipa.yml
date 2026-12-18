@@ -6,11 +6,16 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS Runner image (macos-15-intel avoids arm64 queue congestion)"
+        required: false
+        default: "macos-15-intel"
 
 jobs:
   build-unsigned-ipa:
     name: Build Unsigned IPA (macOS)
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout Repository
