@@ -1,5 +1,5 @@
 import AudioToolbox
-import AVFoundation
+@preconcurrency import AVFoundation
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -300,10 +300,10 @@ enum LivePhotoPackager {
 
         var formatDesc: CMMetadataFormatDescription? = nil
         let status = CMMetadataFormatDescriptionCreateWithMetadataSpecifications(
-            kCFAllocatorDefault,
-            kCMMetadataFormatType_Boxed,
-            [spec] as CFArray,
-            &formatDesc
+            allocator: kCFAllocatorDefault,
+            metadataType: kCMMetadataFormatType_Boxed,
+            metadataSpecifications: [spec] as CFArray,
+            formatDescriptionOut: &formatDesc
         )
 
         guard status == noErr, let validFormatDesc = formatDesc else {
