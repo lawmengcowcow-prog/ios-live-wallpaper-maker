@@ -16,3 +16,8 @@ output/
 !default.mode2v3
 *.perspectivev3
 !default.perspectivev3
+diag/
+.tmp/
+IPA/
+iTunes64Setup.exe
+.research_tmp/

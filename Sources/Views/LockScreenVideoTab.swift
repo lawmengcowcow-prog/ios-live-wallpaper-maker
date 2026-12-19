@@ -2,6 +2,7 @@ import AVFoundation
 import AVKit
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct LockScreenVideoTab: View {
@@ -26,6 +27,9 @@ struct LockScreenVideoTab: View {
     @State private var isExporting = false
     @State private var statusMessage: String? = nil
     @State private var errorMessage: String? = nil
+    @State private var diagnosticReport: String? = nil
+    @State private var lastSavedAssetID: String? = nil
+    @State private var isCheckingLibrary = false
 
     var body: some View {
         Form {
@@ -193,6 +197,38 @@ struct LockScreenVideoTab: View {
                         .font(.subheadline)
                 }
             }
+
+            if let report = diagnosticReport {
+                Section("診斷報告（請截圖回報）") {
+                    Text(report)
+                        .font(.system(size: 10, design: .monospaced))
+                        .textSelection(.enabled)
+
+                    if let id = lastSavedAssetID {
+                        Button {
+                            Task {
+                                isCheckingLibrary = true
+                                let libReport = await LivePhotoDiagnostics.libraryReport(localIdentifier: id)
+                                diagnosticReport = report + "\n\n" + libReport
+                                isCheckingLibrary = false
+                            }
+                        } label: {
+                            if isCheckingLibrary {
+                                ProgressView()
+                            } else {
+                                Label("再檢查相簿內實際儲存的檔案", systemImage: "magnifyingglass")
+                            }
+                        }
+                        .disabled(isCheckingLibrary)
+                    }
+
+                    Button {
+                        UIPasteboard.general.string = report
+                    } label: {
+                        Label("複製報告文字", systemImage: "doc.on.doc")
+                    }
+                }
+            }
         }
         .navigationTitle("鎖定畫面 (Live)")
         .onChange(of: pickerItem) { _, newItem in
@@ -324,7 +360,10 @@ struct LockScreenVideoTab: View {
             )
             defer { pair.cleanupTemporaryFiles() }
 
-            try await PhotoLibrarySaver.saveLivePhotoToLibrary(pair: pair)
+            let report = await LivePhotoDiagnostics.fileReport(pair: pair)
+            let savedID = try await PhotoLibrarySaver.saveLivePhotoToLibrary(pair: pair)
+            diagnosticReport = report
+            lastSavedAssetID = savedID
 
             let shortID = String(pair.assetIdentifier.prefix(8))
             statusMessage = String(
