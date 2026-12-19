@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import Photos
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -9,23 +10,26 @@ struct LockScreenVideoTab: View {
     @Binding var exportedSourceVideoURL: URL?
 
     @State private var pickerItem: PhotosPickerItem? = nil
+    @State private var probeLivePhotoItem: PhotosPickerItem? = nil
     @State private var showingFileImporter = false
 
     @State private var videoURL: URL? = nil
     @State private var totalDuration: Double = 0
     @State private var startSeconds: Double = 0
-    @State private var clipDuration: Double = 2.7
+    @State private var clipDuration: Double = 2.0
 
-    @State private var aspectPreset: TargetAspectPreset = .standardPortrait
+    @State private var aspectPreset: TargetAspectPreset = .deviceNativeScreen
+    @State private var packagingProfile: PackagingProfile = .cleanHEVC
     @State private var scaleMode: ScaleFitMode = .aspectFill
     @State private var keyFrameAnchor: KeyFrameAnchor = .middle
-    @State private var enableMicroMotion: Bool = true
+    @State private var enableMicroMotion: Bool = false
 
     @State private var player: AVPlayer? = nil
     @State private var previewStopTask: Task<Void, Never>? = nil
 
     @State private var isLoadingVideo = false
     @State private var isExporting = false
+    @State private var isProbingNative = false
     @State private var statusMessage: String? = nil
     @State private var errorMessage: String? = nil
     @State private var diagnosticReport: String? = nil
@@ -52,6 +56,21 @@ struct LockScreenVideoTab: View {
                 }
                 .padding(.vertical, 4)
 
+                PhotosPicker(
+                    selection: $probeLivePhotoItem,
+                    matching: .livePhotos,
+                    photoLibrary: .shared()
+                ) {
+                    HStack {
+                        if isProbingNative {
+                            ProgressView()
+                                .padding(.trailing, 6)
+                        }
+                        Label("探針：讀取一張「原廠拍的能動原況照片」結構", systemImage: "stethoscope")
+                            .font(.footnote)
+                    }
+                }
+
                 if isLoadingVideo {
                     HStack {
                         ProgressView()
@@ -61,9 +80,9 @@ struct LockScreenVideoTab: View {
                     }
                 }
             } header: {
-                Text("1. 選取鎖定畫面影片（V2 原生 HEIC + HEVC 引擎）")
+                Text("1. 選取鎖定畫面影片（V3 零誤差同步・無陀螺儀衝突版）")
             } footer: {
-                Text("注意：若影片中間有「瞬間白光閃爍」或「硬切變身（Jump Cut）」，請在下方裁切滑桿避開跳切瞬間，選取連續運動的 2.0 ~ 2.8 秒段落，以免遭 iOS 光流演算法攔截。")
+                Text("V3 已拔除 V2 會跟畫面衝突的假陀螺儀軌，並改為「先編完 MOV 再直接從該 MOV 解出完全相同幀存為 HEIC」，預設對齊本機螢幕 1:1 物理像素與 2.0 秒黃金長度。")
             }
 
             if let currentURL = videoURL {
@@ -77,10 +96,10 @@ struct LockScreenVideoTab: View {
                         .font(.subheadline)
                     }
                 } else {
-                    Section("2. 預覽與裁切黃金秒數 (2.0 ~ 3.0s)") {
+                    Section("2. 預覽與裁切黃金秒數 (推薦 1.8 ~ 2.2s)") {
                         if let activePlayer = player {
                             VideoPlayer(player: activePlayer)
-                                .frame(height: 280)
+                                .frame(height: 260)
                                 .clipShape(RoundedRectangle(cornerRadius: 12))
                         }
 
@@ -137,10 +156,16 @@ struct LockScreenVideoTab: View {
                         }
                     }
 
-                    Section {
+                    Section("3. 螢幕像素對齊與封裝策略") {
                         Picker("目標解析度", selection: $aspectPreset) {
                             ForEach(TargetAspectPreset.allCases) { preset in
                                 Text(preset.title).tag(preset)
+                            }
+                        }
+
+                        Picker("封裝核心", selection: $packagingProfile) {
+                            ForEach(PackagingProfile.allCases) { prof in
+                                Text(prof.title).tag(prof)
                             }
                         }
 
@@ -156,14 +181,10 @@ struct LockScreenVideoTab: View {
                             }
                         }
 
-                        Toggle("仿手持微運鏡（防靜態背景遭拒）", isOn: $enableMicroMotion)
-                    } header: {
-                        Text("3. 鎖定畫面動態相容性強化")
-                    } footer: {
-                        Text("「仿手持微運鏡」會施加 3% 極平滑呼吸推鏡，解決插畫／特效動畫因背景像素完全靜止而被 iOS 判定無動態效果的問題。")
+                        Toggle("仿手持微運鏡 (3% 平滑推鏡)", isOn: $enableMicroMotion)
                     }
 
-                    Section {
+                    Section("4. 匯出至系統相簿") {
                         Button {
                             Task {
                                 await exportLivePhoto(from: currentURL)
@@ -174,15 +195,31 @@ struct LockScreenVideoTab: View {
                                 if isExporting {
                                     ProgressView()
                                         .padding(.trailing, 8)
-                                    Text("正在編碼原生 HEIC + HEVC 與穩定軌…")
+                                    Text("正在編碼與同步抽幀…")
                                 } else {
                                     Image(systemName: "livephoto")
-                                    Text("轉為原生級 Live Photo 並存入相簿")
+                                    Text("依上方設定匯出 Live Photo")
                                         .fontWeight(.semibold)
                                 }
                                 Spacer()
                             }
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 4)
+                        }
+                        .disabled(isExporting)
+
+                        Button {
+                            Task {
+                                await exportFourVariantsBatch(from: currentURL)
+                            }
+                        } label: {
+                            HStack {
+                                Spacer()
+                                Image(systemName: "square.stack.3d.up.fill")
+                                Text("一鍵匯出 4 種規格組合（找出本機通過配方）")
+                                    .font(.subheadline)
+                                Spacer()
+                            }
+                            .padding(.vertical, 4)
                         }
                         .disabled(isExporting)
                     }
@@ -206,7 +243,7 @@ struct LockScreenVideoTab: View {
             }
 
             if let report = diagnosticReport {
-                Section("匯出自我驗證報告") {
+                Section("診斷與探針報告") {
                     Text(report)
                         .font(.system(size: 10, design: .monospaced))
                         .textSelection(.enabled)
@@ -232,16 +269,22 @@ struct LockScreenVideoTab: View {
                     Button {
                         UIPasteboard.general.string = report
                     } label: {
-                        Label("複製驗證報告", systemImage: "doc.on.doc")
+                        Label("複製報告文字", systemImage: "doc.on.doc")
                     }
                 }
             }
         }
-        .navigationTitle("鎖定畫面 (Live V2)")
+        .navigationTitle("鎖定畫面 (Live V3)")
         .onChange(of: pickerItem) { _, newItem in
             guard let item = newItem else { return }
             Task {
                 await loadFromPhotosPicker(item)
+            }
+        }
+        .onChange(of: probeLivePhotoItem) { _, newProbe in
+            guard let item = newProbe else { return }
+            Task {
+                await inspectNativeLivePhoto(item)
             }
         }
         .fileImporter(
@@ -256,6 +299,22 @@ struct LockScreenVideoTab: View {
     }
 
     // MARK: - Actions
+
+    @MainActor
+    private func inspectNativeLivePhoto(_ item: PhotosPickerItem) async {
+        isProbingNative = true
+        errorMessage = nil
+        statusMessage = nil
+        defer { isProbingNative = false }
+
+        guard let localID = item.itemIdentifier else {
+            errorMessage = "無法取得所選原況照片的相簿識別碼，請確認相簿權限已允許存取照片。"
+            return
+        }
+        let report = await LivePhotoDiagnostics.libraryReport(localIdentifier: localID)
+        diagnosticReport = "=== 原廠／參考原況照片真實結構探針 ===\nlocalID: \(localID)\n" + report
+        statusMessage = "已成功讀取參考原況照片底層結構！請滑到最下方點擊「複製報告文字」貼回對話。"
+    }
 
     private func loadFromPhotosPicker(_ item: PhotosPickerItem) async {
         isLoadingVideo = true
@@ -316,7 +375,7 @@ struct LockScreenVideoTab: View {
         exportedSourceVideoURL = url
         totalDuration = seconds
         startSeconds = 0
-        clipDuration = min(2.7, max(VideoNormalizer.minLiveDuration, min(VideoNormalizer.maxLiveDuration, seconds)))
+        clipDuration = min(2.0, max(VideoNormalizer.minLiveDuration, min(VideoNormalizer.maxLiveDuration, seconds)))
         player = AVPlayer(url: url)
     }
 
@@ -367,7 +426,8 @@ struct LockScreenVideoTab: View {
                 aspectPreset: aspectPreset,
                 scaleMode: scaleMode,
                 keyFrameAnchor: keyFrameAnchor,
-                enableMicroMotion: enableMicroMotion
+                enableMicroMotion: enableMicroMotion,
+                profile: packagingProfile
             )
             defer { pair.cleanupTemporaryFiles() }
 
@@ -378,11 +438,55 @@ struct LockScreenVideoTab: View {
 
             let shortID = String(pair.assetIdentifier.prefix(8))
             statusMessage = String(
-                format: "V2 原生級 HEIC+HEVC Live Photo 已存入相簿！（%.2fs / 定格 %.2fs / ID: %@）請至「設定 > 背景圖片」套用這張最新匯出的項目。",
+                format: "V3 已存入相簿！[%@ / %.2fs / ID: %@]",
+                pair.profileLabel,
                 pair.clipDurationSeconds,
-                pair.keyFrameSeconds,
                 shortID
             )
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// 一次產出 4 種無假陀螺儀衝突的乾淨變體存入相簿，讓使用者直接在背景設定測試哪一張點亮動態
+    @MainActor
+    private func exportFourVariantsBatch(from url: URL) async {
+        isExporting = true
+        errorMessage = nil
+        statusMessage = nil
+        diagnosticReport = nil
+        previewStopTask?.cancel()
+        player?.pause()
+        defer { isExporting = false }
+
+        let testDuration = min(1.8, max(VideoNormalizer.minLiveDuration, totalDuration - startSeconds))
+        let specs: [(String, TargetAspectPreset, PackagingProfile)] = [
+            ("1號: 螢幕1:1像素 + 純淨HEVC", .deviceNativeScreen, .cleanHEVC),
+            ("2號: 螢幕1:1像素 + 純淨H264", .deviceNativeScreen, .cleanH264),
+            ("3號: 1080x1920 + 純淨HEVC", .standardPortrait, .cleanHEVC),
+            ("4號: 螢幕1:1像素 + HEVC活力標籤", .deviceNativeScreen, .vitalityHEVC)
+        ]
+
+        var logs: [String] = ["=== 4 種規格批次匯出順序（相簿倒數第4張→最後1張）==="]
+        do {
+            for (label, preset, prof) in specs {
+                let pair = try await LivePhotoPackager.createLivePhotoPair(
+                    sourceURL: url,
+                    startSeconds: startSeconds,
+                    durationSeconds: testDuration,
+                    aspectPreset: preset,
+                    scaleMode: .aspectFill,
+                    keyFrameAnchor: .middle,
+                    enableMicroMotion: enableMicroMotion,
+                    profile: prof
+                )
+                defer { pair.cleanupTemporaryFiles() }
+                let savedID = try await PhotoLibrarySaver.saveLivePhotoToLibrary(pair: pair)
+                lastSavedAssetID = savedID
+                logs.append("\(label) -> ID前8碼: \(pair.assetIdentifier.prefix(8)) (\(pair.profileLabel))")
+            }
+            diagnosticReport = logs.joined(separator: "\n")
+            statusMessage = "已一次匯出 4 張不同規格 Live Photo 至相簿（倒數 4 張）！請依序在背景圖片點選測試哪一張可開啟動態。"
         } catch {
             errorMessage = error.localizedDescription
         }

@@ -1,17 +1,32 @@
 import CoreGraphics
 import Foundation
+import UIKit
 
 /// 輸出桌布的目標直向解析度規格
 enum TargetAspectPreset: String, CaseIterable, Identifiable {
+    case deviceNativeScreen = "device_native"
     case standardPortrait = "standard_9_16"
     case modernFullScreen = "modern_9_19_5"
 
     var id: String { rawValue }
 
+    /// 讀取當前 iPhone 螢幕真實物理像素並對齊偶數（硬體視訊編碼器要求寬高為 2 的倍數）
+    static var currentDeviceEvenScreenSize: CGSize {
+        let bounds = UIScreen.main.nativeBounds
+        let rawW = Int(min(bounds.width, bounds.height))
+        let rawH = Int(max(bounds.width, bounds.height))
+        let evenW = max(720, (rawW / 2) * 2)
+        let evenH = max(1280, (rawH / 2) * 2)
+        return CGSize(width: evenW, height: evenH)
+    }
+
     var title: String {
         switch self {
+        case .deviceNativeScreen:
+            let s = Self.currentDeviceEvenScreenSize
+            return "本機螢幕 1:1 像素 (\(Int(s.width))×\(Int(s.height)) 免系統縮放)"
         case .standardPortrait:
-            return "標準直向 1080×1920 (推薦：鎖屏動態相容性最高)"
+            return "標準直向 1080×1920 (9:16)"
         case .modernFullScreen:
             return "全螢幕比例 1080×2340 (9:19.5)"
         }
@@ -19,11 +34,46 @@ enum TargetAspectPreset: String, CaseIterable, Identifiable {
 
     var renderSize: CGSize {
         switch self {
+        case .deviceNativeScreen:
+            return Self.currentDeviceEvenScreenSize
         case .standardPortrait:
             return CGSize(width: 1080, height: 1920)
         case .modernFullScreen:
             return CGSize(width: 1080, height: 2340)
         }
+    }
+}
+
+/// V3 底層封裝策略（徹底移除外來矛盾假陀螺儀軌）
+enum PackagingProfile: String, CaseIterable, Identifiable {
+    case cleanHEVC = "clean_hevc"
+    case cleanH264 = "clean_h264"
+    case vitalityHEVC = "vitality_hevc"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .cleanHEVC:
+            return "純淨 HEIC + HEVC (推薦：無假陀螺儀衝突)"
+        case .cleanH264:
+            return "純淨 HEIC + H.264 (高相容硬體解碼)"
+        case .vitalityHEVC:
+            return "HEIC + HEVC + 活力標籤與空間矩陣 (無假陀螺儀)"
+        }
+    }
+
+    var useHEVC: Bool {
+        switch self {
+        case .cleanHEVC, .vitalityHEVC:
+            return true
+        case .cleanH264:
+            return false
+        }
+    }
+
+    var includeExtendedVitalityAndTransform: Bool {
+        self == .vitalityHEVC
     }
 }
 
@@ -47,19 +97,19 @@ enum ScaleFitMode: String, CaseIterable, Identifiable {
 /// Live Photo 鎖定畫面靜態封面幀（still-image-time）錨點位置
 enum KeyFrameAnchor: String, CaseIterable, Identifiable {
     case middle = "middle"
-    case end = "end"
     case start = "start"
+    case end = "end"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .middle:
-            return "中段定格 50%（推薦：iOS 鎖屏動態通過率最高）"
-        case .end:
-            return "後段定格 80%（接近結尾但保留過渡緩衝）"
+            return "中段定格 50%（推薦：前後皆有緩衝）"
         case .start:
-            return "前段定格 20%（接近開頭但保留過渡緩衝）"
+            return "前段定格 20%"
+        case .end:
+            return "後段定格 80%"
         }
     }
 
@@ -67,10 +117,10 @@ enum KeyFrameAnchor: String, CaseIterable, Identifiable {
         switch self {
         case .middle:
             return 0.50
-        case .end:
-            return 0.80
         case .start:
             return 0.20
+        case .end:
+            return 0.80
         }
     }
 }
@@ -96,7 +146,7 @@ enum WallpaperMakerError: LocalizedError {
         case .compositionSetupFailed:
             return "建立視訊合成軌道失敗。"
         case .frameExtractionFailed:
-            return "擷取高畫質靜態關鍵影格失敗。"
+            return "從已編碼 MOV 擷取同步關鍵影格失敗。"
         case .imageEncodingFailed:
             return "編碼 HEIC 靜態影像或寫入 Apple MakerNote Metadata 失敗。"
         case .metadataCreationFailed:

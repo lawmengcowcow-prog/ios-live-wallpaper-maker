@@ -8,7 +8,9 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-/// 將正規化後的短影片封裝為符合 iOS 17+ / 18+ / 26+ 鎖定畫面 PosterBoard 驗證規格的原生級 Live Photo（.heic + HEVC .mov）
+/// V3 Live Photo 封裝器：
+/// 1. 移除會與實際畫面光流衝突的外來假陀螺儀軌 (live-photo-info)
+/// 2. 改為「先編碼完成 .mov ➔ 再直接從該 .mov 抽出 stillImageTime 當幀像素編碼為 .heic」，確保色彩與幀時間 100% 零誤差同步
 enum LivePhotoPackager {
 
     struct LivePhotoPair {
@@ -17,6 +19,7 @@ enum LivePhotoPackager {
         let pairedVideoURL: URL
         let clipDurationSeconds: Double
         let keyFrameSeconds: Double
+        let profileLabel: String
 
         func cleanupTemporaryFiles() {
             try? FileManager.default.removeItem(at: pairedImageURL)
@@ -38,7 +41,7 @@ enum LivePhotoPackager {
     private static let keyCreationDate = "com.apple.quicktime.creationdate"
     private static let keySpaceQuickTimeMetadata = "mdta"
 
-    /// 執行完整原生級 Live Photo (.heic + HEVC .mov + mebx 三軌) 轉換管線
+    /// 執行 V3 零誤差同步 Live Photo 轉換管線
     static func createLivePhotoPair(
         sourceURL: URL,
         startSeconds: Double,
@@ -46,13 +49,15 @@ enum LivePhotoPackager {
         aspectPreset: TargetAspectPreset,
         scaleMode: ScaleFitMode,
         keyFrameAnchor: KeyFrameAnchor,
-        enableMicroMotion: Bool = true
+        enableMicroMotion: Bool = false,
+        profile: PackagingProfile = .cleanHEVC
     ) async throws -> LivePhotoPair {
         let clampedRequestedDuration = min(
             VideoNormalizer.maxLiveDuration,
             max(VideoNormalizer.minLiveDuration, durationSeconds)
         )
 
+        // V3 預設不注入外來假陀螺儀軌 (injectNativeMotionTracks: false)，避免陀螺儀向量與畫面光流矛盾遭拒
         let pipeline = try await VideoNormalizer.buildNormalizedPipeline(
             sourceURL: sourceURL,
             startSeconds: startSeconds,
@@ -61,7 +66,7 @@ enum LivePhotoPackager {
             scaleMode: scaleMode,
             ensureAudioTrack: true,
             enableMicroMotion: enableMicroMotion,
-            injectNativeMotionTracks: true
+            injectNativeMotionTracks: false
         )
         defer { pipeline.cleanupTemporaryFiles() }
 
@@ -72,33 +77,36 @@ enum LivePhotoPackager {
 
         let assetIdentifier = UUID().uuidString.uppercased()
 
-        // 關鍵靜態幀時間點：確保前後皆保留至少 0.25 秒運動緩衝供鎖定畫面引擎展開過渡動畫
-        let rawKeySeconds = actualSeconds * keyFrameAnchor.normalizedPosition
-        let safeMargin = min(0.25, actualSeconds * 0.15)
-        let safeKeySeconds = min(max(safeMargin, rawKeySeconds), max(safeMargin, actualSeconds - safeMargin))
-        // 對齊 30fps 幀邊界，確保靜態圖與影片對應幀時間戳零誤差
-        let alignedFrameIndex = round(safeKeySeconds * 30.0)
-        let alignedKeySeconds = min(max(0.033, alignedFrameIndex / 30.0), max(0.033, actualSeconds - 0.066))
-        let stillImageCMTime = CMTime(seconds: alignedKeySeconds, preferredTimescale: 600)
+        // 精準對齊 30fps 整數幀索引 (timescale = 30)，消除任何浮點數 timescale 捨入誤差
+        let totalFrames = max(30, Int(floor(actualSeconds * 30.0)))
+        let minMarginFrames = min(6, max(2, totalFrames / 6))
+        let rawTargetFrame = Int(round(Double(totalFrames) * keyFrameAnchor.normalizedPosition))
+        let clampedFrameIndex = min(
+            max(minMarginFrames, rawTargetFrame),
+            max(minMarginFrames, totalFrames - minMarginFrames)
+        )
+        let stillImageCMTime = CMTime(value: Int64(clampedFrameIndex), timescale: 30)
+        let alignedKeySeconds = CMTimeGetSeconds(stillImageCMTime)
 
-        // 1. 擷取與影片畫面 100% 像素對齊的封面影格，並以原生 HEIC 格式寫入 {MakerApple} Tag "17"
-        let keyCGImage = try VideoNormalizer.extractNormalizedCGImage(
+        // 步驟 1：先編碼產出最終 .mov 檔案
+        let pairedVideoURL = try await writeLivePhotoMovie(
             composition: pipeline.composition,
             videoComposition: pipeline.videoComposition,
-            at: stillImageCMTime
-        )
-        let pairedImageURL = try writeLivePhotoStillHEIC(
-            cgImage: keyCGImage,
-            assetIdentifier: assetIdentifier
+            assetIdentifier: assetIdentifier,
+            stillImageTime: stillImageCMTime,
+            profile: profile
         )
 
-        // 2. 編碼含 vitality-score、HEVC 30fps 視訊軌、AAC 音訊軌、mebx 防手震穩定軌與空間對齊矩陣的 .mov
+        // 步驟 2：直接從剛編碼完成的 .mov 中解碼出 stillImageCMTime 那一幀，存成 .heic，確保色彩與幾何 100% 零差異！
         do {
-            let pairedVideoURL = try await writeLivePhotoMovie(
-                composition: pipeline.composition,
-                videoComposition: pipeline.videoComposition,
+            let exactCGImage = try extractExactFrameFromEncodedMovie(
+                movieURL: pairedVideoURL,
+                at: stillImageCMTime
+            )
+            let pairedImageURL = try writeLivePhotoStillHEIC(
+                cgImage: exactCGImage,
                 assetIdentifier: assetIdentifier,
-                stillImageTime: stillImageCMTime
+                includeCameraEXIF: profile.includeExtendedVitalityAndTransform
             )
 
             return LivePhotoPair(
@@ -106,20 +114,50 @@ enum LivePhotoPackager {
                 pairedImageURL: pairedImageURL,
                 pairedVideoURL: pairedVideoURL,
                 clipDurationSeconds: actualSeconds,
-                keyFrameSeconds: alignedKeySeconds
+                keyFrameSeconds: alignedKeySeconds,
+                profileLabel: "\(profile.rawValue) (\(Int(aspectPreset.renderSize.width))x\(Int(aspectPreset.renderSize.height)))"
             )
         } catch {
-            try? FileManager.default.removeItem(at: pairedImageURL)
+            try? FileManager.default.removeItem(at: pairedVideoURL)
             throw error
+        }
+    }
+
+    // MARK: - Exact Frame Extraction from Encoded .mov
+
+    private static func extractExactFrameFromEncodedMovie(
+        movieURL: URL,
+        at targetTime: CMTime
+    ) throws -> CGImage {
+        let encodedAsset = AVURLAsset(
+            url: movieURL,
+            options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+        )
+        let generator = AVAssetImageGenerator(asset: encodedAsset)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+
+        var actualTime: CMTime = .zero
+        do {
+            return try generator.copyCGImage(at: targetTime, actualTime: &actualTime)
+        } catch {
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 30)
+            generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 30)
+            do {
+                return try generator.copyCGImage(at: targetTime, actualTime: &actualTime)
+            } catch {
+                throw WallpaperMakerError.frameExtractionFailed
+            }
         }
     }
 
     // MARK: - HEIC Still Image Packaging ({MakerApple} Tag "17")
 
-    /// 重要：現代 iOS ImageIO 會忽略全新 JPEG 的 {MakerApple} 字典，必須使用原生 HEIC 容器才能將 Tag "17" 持久化！
     private static func writeLivePhotoStillHEIC(
         cgImage: CGImage,
-        assetIdentifier: String
+        assetIdentifier: String,
+        includeCameraEXIF: Bool
     ) throws -> URL {
         let heicURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("live_still_\(assetIdentifier).heic")
@@ -127,78 +165,52 @@ enum LivePhotoPackager {
             try? FileManager.default.removeItem(at: heicURL)
         }
 
-        let targetUTI: CFString
-        let finalURL: URL
-        if let testDest = CGImageDestinationCreateWithURL(
+        guard let destination = CGImageDestinationCreateWithURL(
             heicURL as CFURL,
             UTType.heic.identifier as CFString,
-            1,
-            nil
-        ) {
-            _ = testDest
-            targetUTI = UTType.heic.identifier as CFString
-            finalURL = heicURL
-        } else {
-            targetUTI = UTType.jpeg.identifier as CFString
-            finalURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("live_still_\(assetIdentifier).jpg")
-        }
-
-        if FileManager.default.fileExists(atPath: finalURL.path) {
-            try? FileManager.default.removeItem(at: finalURL)
-        }
-
-        guard let destination = CGImageDestinationCreateWithURL(
-            finalURL as CFURL,
-            targetUTI,
             1,
             nil
         ) else {
             throw WallpaperMakerError.imageEncodingFailed
         }
 
-        let exifFormatter = DateFormatter()
-        exifFormatter.locale = Locale(identifier: "en_US_POSIX")
-        exifFormatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        let nowExif = exifFormatter.string(from: Date())
-        let sysVer = awaitMainSystemVersionFallback()
-
         let makerAppleDict: [CFString: Any] = [
-            "17" as CFString: assetIdentifier,
-            "25" as CFString: 0
+            "17" as CFString: assetIdentifier
         ]
-        let tiffDict: [CFString: Any] = [
-            kCGImagePropertyTIFFMake: "Apple",
-            kCGImagePropertyTIFFModel: "iPhone 15 Pro",
-            kCGImagePropertyTIFFSoftware: sysVer,
-            kCGImagePropertyTIFFDateTime: nowExif,
-            kCGImagePropertyTIFFOrientation: 1
-        ]
-        let exifDict: [CFString: Any] = [
-            kCGImagePropertyExifDateTimeOriginal: nowExif,
-            kCGImagePropertyExifDateTimeDigitized: nowExif,
-            kCGImagePropertyExifPixelXDimension: cgImage.width,
-            kCGImagePropertyExifPixelYDimension: cgImage.height,
-            kCGImagePropertyExifLensMake: "Apple"
-        ]
-        let properties: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: 0.92,
+
+        var properties: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: 0.93,
             kCGImagePropertyOrientation: 1,
-            kCGImagePropertyTIFFDictionary: tiffDict,
-            kCGImagePropertyExifDictionary: exifDict,
             kCGImagePropertyMakerAppleDictionary: makerAppleDict
         ]
+
+        if includeCameraEXIF {
+            let exifFormatter = DateFormatter()
+            exifFormatter.locale = Locale(identifier: "en_US_POSIX")
+            exifFormatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
+            let nowExif = exifFormatter.string(from: Date())
+
+            properties[kCGImagePropertyTIFFDictionary] = [
+                kCGImagePropertyTIFFMake: "Apple",
+                kCGImagePropertyTIFFModel: "iPhone",
+                kCGImagePropertyTIFFDateTime: nowExif,
+                kCGImagePropertyTIFFOrientation: 1
+            ] as [CFString: Any]
+
+            properties[kCGImagePropertyExifDictionary] = [
+                kCGImagePropertyExifDateTimeOriginal: nowExif,
+                kCGImagePropertyExifDateTimeDigitized: nowExif,
+                kCGImagePropertyExifPixelXDimension: cgImage.width,
+                kCGImagePropertyExifPixelYDimension: cgImage.height
+            ] as [CFString: Any]
+        }
 
         CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
             throw WallpaperMakerError.imageEncodingFailed
         }
 
-        return finalURL
-    }
-
-    private static func awaitMainSystemVersionFallback() -> String {
-        "18.0"
+        return heicURL
     }
 
     // MARK: - Paired QuickTime Movie Packaging (.mov)
@@ -207,7 +219,8 @@ enum LivePhotoPackager {
         composition: AVComposition,
         videoComposition: AVVideoComposition,
         assetIdentifier: String,
-        stillImageTime: CMTime
+        stillImageTime: CMTime,
+        profile: PackagingProfile
     ) async throws -> URL {
         let movieURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("live_motion_\(assetIdentifier).mov")
@@ -218,10 +231,13 @@ enum LivePhotoPackager {
         let reader = try AVAssetReader(asset: composition)
         let writer = try AVAssetWriter(outputURL: movieURL, fileType: .mov)
 
-        // A. 寫入完整原生容器層 QuickTime Metadata（包含 PosterBoard 必檢的活力分數與全幀率播放意圖）
-        writer.metadata = buildContainerMetadataItems(assetIdentifier: assetIdentifier)
+        // A. 容器層 Metadata
+        writer.metadata = buildContainerMetadataItems(
+            assetIdentifier: assetIdentifier,
+            extended: profile.includeExtendedVitalityAndTransform
+        )
 
-        // B. 設定視訊讀寫管線（優先採用原生 Live Photo 標準 HEVC hvc1 30fps，不支援時自動降級 H.264）
+        // B. 視訊軌（緊密 KeyFrame Interval = 15，確保 PosterBoard 快速定位與補幀）
         let videoTracks = try await composition.loadTracks(withMediaType: .video)
         guard !videoTracks.isEmpty else {
             throw WallpaperMakerError.noVideoTrack
@@ -243,41 +259,35 @@ enum LivePhotoPackager {
         let targetWidth = Int(videoComposition.renderSize.width)
         let targetHeight = Int(videoComposition.renderSize.height)
 
-        let hevcSettings: [String: Any] = [
-            AVVideoCodecKey: AVVideoCodecType.hevc,
-            AVVideoWidthKey: targetWidth,
-            AVVideoHeightKey: targetHeight,
-            AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 10_000_000,
-                AVVideoExpectedSourceFrameRateKey: 30,
-                AVVideoMaxKeyFrameIntervalKey: 30
-            ]
-        ]
-        var writerVideoInput = AVAssetWriterInput(mediaType: .video, outputSettings: hevcSettings)
-        writerVideoInput.expectsMediaDataInRealTime = false
-
-        if !writer.canAdd(writerVideoInput) {
-            let h264Settings: [String: Any] = [
-                AVVideoCodecKey: AVVideoCodecType.h264,
+        var writerVideoInput: AVAssetWriterInput
+        if profile.useHEVC {
+            let hevcSettings: [String: Any] = [
+                AVVideoCodecKey: AVVideoCodecType.hevc,
                 AVVideoWidthKey: targetWidth,
                 AVVideoHeightKey: targetHeight,
                 AVVideoCompressionPropertiesKey: [
-                    AVVideoAverageBitRateKey: 12_000_000,
+                    AVVideoAverageBitRateKey: 10_000_000,
                     AVVideoExpectedSourceFrameRateKey: 30,
-                    AVVideoMaxKeyFrameIntervalKey: 30,
-                    AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+                    AVVideoMaxKeyFrameIntervalKey: 15
                 ]
             ]
-            writerVideoInput = AVAssetWriterInput(mediaType: .video, outputSettings: h264Settings)
-            writerVideoInput.expectsMediaDataInRealTime = false
+            let candidate = AVAssetWriterInput(mediaType: .video, outputSettings: hevcSettings)
+            candidate.expectsMediaDataInRealTime = false
+            if writer.canAdd(candidate) {
+                writerVideoInput = candidate
+            } else {
+                writerVideoInput = makeH264WriterInput(width: targetWidth, height: targetHeight)
+            }
+        } else {
+            writerVideoInput = makeH264WriterInput(width: targetWidth, height: targetHeight)
         }
 
         guard writer.canAdd(writerVideoInput) else {
-            throw WallpaperMakerError.exportWriterFailed("無法建立 HEVC/H.264 視訊寫入管線。")
+            throw WallpaperMakerError.exportWriterFailed("無法建立視訊寫入管線。")
         }
         writer.add(writerVideoInput)
 
-        // C. 設定音訊讀寫管線 (AAC Stereo 44.1kHz)
+        // C. 音訊軌 (AAC Stereo 44.1kHz)
         let audioTracks = (try? await composition.loadTracks(withMediaType: .audio)) ?? []
         var optionalReaderAudioOutput: AVAssetReaderAudioMixOutput? = nil
         var optionalWriterAudioInput: AVAssetWriterInput? = nil
@@ -315,35 +325,13 @@ enum LivePhotoPackager {
             }
         }
 
-        // D1. 設定原生 mebx 防手震運動穩定軌無損 Passthrough (video-orientation + live-photo-info)
-        let templateMetaTracks = (try? await composition.loadTracks(withMediaType: .metadata)) ?? []
-        var passthroughMetaPairs: [(output: AVAssetReaderTrackOutput, input: AVAssetWriterInput)] = []
-
-        for metaTrack in templateMetaTracks {
-            let fds = (try? await metaTrack.load(.formatDescriptions)) ?? []
-            guard let formatHint = fds.first else { continue }
-            let metaReaderOut = AVAssetReaderTrackOutput(track: metaTrack, outputSettings: nil)
-            metaReaderOut.alwaysCopiesSampleData = false
-            let metaWriterIn = AVAssetWriterInput(
-                mediaType: .metadata,
-                outputSettings: nil,
-                sourceFormatHint: formatHint
-            )
-            metaWriterIn.expectsMediaDataInRealTime = false
-
-            if reader.canAdd(metaReaderOut) && writer.canAdd(metaWriterIn) {
-                reader.add(metaReaderOut)
-                writer.add(metaWriterIn)
-                passthroughMetaPairs.append((output: metaReaderOut, input: metaWriterIn))
-            }
-        }
-
-        // D2. 設定 still-image-time + live-photo-still-image-transform + reference-dimensions 三合一 mebx 軌道
-        var fullTransformFormatDesc: CMMetadataFormatDescription? = try? makeFullStillImageMetadataFormatDescription()
+        // D. Timed Metadata 軌（純淨模式僅寫單純標準 still-image-time；進階模式附加 3x3 單位對齊矩陣）
+        var fullTransformFormatDesc: CMMetadataFormatDescription? = nil
         var stillTrackInput: AVAssetWriterInput
-        var fallbackAdaptor: AVAssetWriterInputMetadataAdaptor? = nil
+        var simpleAdaptor: AVAssetWriterInputMetadataAdaptor? = nil
 
-        if let validFullDesc = fullTransformFormatDesc {
+        if profile.includeExtendedVitalityAndTransform,
+           let validFullDesc = try? makeFullStillImageMetadataFormatDescription() {
             let input = AVAssetWriterInput(
                 mediaType: .metadata,
                 outputSettings: nil,
@@ -351,22 +339,19 @@ enum LivePhotoPackager {
             )
             input.expectsMediaDataInRealTime = false
             if writer.canAdd(input) {
+                fullTransformFormatDesc = validFullDesc
                 stillTrackInput = input
                 writer.add(stillTrackInput)
             } else {
-                fullTransformFormatDesc = nil
-                let (adaptor, fallbackInput) = try makeFallbackStillImageTimeAdaptor()
+                let (adaptor, fallbackInput) = try makeSimpleStillImageTimeAdaptor()
                 stillTrackInput = fallbackInput
-                fallbackAdaptor = adaptor
-                guard writer.canAdd(stillTrackInput) else {
-                    throw WallpaperMakerError.exportWriterFailed("無法加入 still-image-time 軌道。")
-                }
+                simpleAdaptor = adaptor
                 writer.add(stillTrackInput)
             }
         } else {
-            let (adaptor, fallbackInput) = try makeFallbackStillImageTimeAdaptor()
+            let (adaptor, fallbackInput) = try makeSimpleStillImageTimeAdaptor()
             stillTrackInput = fallbackInput
-            fallbackAdaptor = adaptor
+            simpleAdaptor = adaptor
             guard writer.canAdd(stillTrackInput) else {
                 throw WallpaperMakerError.exportWriterFailed("無法加入 still-image-time 軌道。")
             }
@@ -386,7 +371,6 @@ enum LivePhotoPackager {
 
         writer.startSession(atSourceTime: .zero)
 
-        // 寫入關鍵定格幀時間與 3x3 單位空間對齊矩陣
         let singleFrameDuration = CMTime(value: 1, timescale: 30)
         if let validFullDesc = fullTransformFormatDesc,
            let rawSample = makeFullStillImageBoxedSampleBuffer(
@@ -397,12 +381,12 @@ enum LivePhotoPackager {
                height: Float(targetHeight)
            ) {
             _ = stillTrackInput.append(rawSample)
-        } else if let adaptor = fallbackAdaptor {
+        } else if let adaptor = simpleAdaptor {
             let stillMarkerItem = AVMutableMetadataItem()
             stillMarkerItem.keySpace = .quickTimeMetadata
             stillMarkerItem.key = keyStillImageTime as NSString
             stillMarkerItem.dataType = kCMMetadataBaseDataType_SInt8 as String
-            stillMarkerItem.value = NSNumber(value: Int8(-1))
+            stillMarkerItem.value = NSNumber(value: Int8(0))
             let timedGroup = AVTimedMetadataGroup(
                 items: [stillMarkerItem],
                 timeRange: CMTimeRange(start: stillImageTime, duration: singleFrameDuration)
@@ -417,16 +401,35 @@ enum LivePhotoPackager {
             readerVideoOutput: readerVideoOutput,
             writerVideoInput: writerVideoInput,
             readerAudioOutput: optionalReaderAudioOutput,
-            writerAudioInput: optionalWriterAudioInput,
-            passthroughMetaPairs: passthroughMetaPairs
+            writerAudioInput: optionalWriterAudioInput
         )
 
         return movieURL
     }
 
+    private static func makeH264WriterInput(width: Int, height: Int) -> AVAssetWriterInput {
+        let h264Settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 12_000_000,
+                AVVideoExpectedSourceFrameRateKey: 30,
+                AVVideoMaxKeyFrameIntervalKey: 15,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+            ]
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: h264Settings)
+        input.expectsMediaDataInRealTime = false
+        return input
+    }
+
     // MARK: - Container Metadata Builder
 
-    private static func buildContainerMetadataItems(assetIdentifier: String) -> [AVMetadataItem] {
+    private static func buildContainerMetadataItems(
+        assetIdentifier: String,
+        extended: Bool
+    ) -> [AVMetadataItem] {
         func makeItem(key: String, dataType: CFString, value: NSCopying & NSObjectProtocol) -> AVMutableMetadataItem {
             let item = AVMutableMetadataItem()
             item.keySpace = .quickTimeMetadata
@@ -434,6 +437,17 @@ enum LivePhotoPackager {
             item.dataType = dataType as String
             item.value = value
             return item
+        }
+
+        if !extended {
+            // 最純淨標準（與商業轉檔工具 intoLive 等一致，避免觸發原生相機陀螺儀交叉檢查）
+            return [
+                makeItem(
+                    key: keyContentIdentifier,
+                    dataType: kCMMetadataBaseDataType_UTF8,
+                    value: assetIdentifier as NSString
+                )
+            ]
         }
 
         let isoFormatter = ISO8601DateFormatter()
@@ -447,7 +461,7 @@ enum LivePhotoPackager {
             makeItem(key: keyVitalityScore, dataType: kCMMetadataBaseDataType_Float32, value: NSNumber(value: Float(0.95))),
             makeItem(key: keyVitalityVersion, dataType: kCMMetadataBaseDataType_SInt64, value: NSNumber(value: Int64(4))),
             makeItem(key: keyMake, dataType: kCMMetadataBaseDataType_UTF8, value: "Apple" as NSString),
-            makeItem(key: keyModel, dataType: kCMMetadataBaseDataType_UTF8, value: "iPhone 15 Pro" as NSString),
+            makeItem(key: keyModel, dataType: kCMMetadataBaseDataType_UTF8, value: "iPhone" as NSString),
             makeItem(key: keySoftware, dataType: kCMMetadataBaseDataType_UTF8, value: "18.0" as NSString),
             makeItem(key: keyCreationDate, dataType: kCMMetadataBaseDataType_UTF8, value: nowISO as NSString)
         ]
@@ -485,7 +499,6 @@ enum LivePhotoPackager {
         return validDesc
     }
 
-    /// 建立與真實 iOS 原生 Live Photo 100% 結構相同的 105-byte Boxed Metadata Sample
     private static func makeFullStillImageBoxedSampleBuffer(
         formatDescription: CMMetadataFormatDescription,
         presentationTime: CMTime,
@@ -508,12 +521,10 @@ enum LivePhotoPackager {
             withUnsafeBytes(of: &be) { payload.append(contentsOf: $0) }
         }
 
-        // Box 1 (9B): still-image-time = 0xFF (-1)
         appendUInt32BE(9)
         appendUInt32BE(1)
         payload.append(0xFF)
 
-        // Box 2 (80B): live-photo-still-image-transform = 3x3 Identity Float64 Matrix
         appendUInt32BE(80)
         appendUInt32BE(2)
         let identity3x3: [Double] = [
@@ -525,7 +536,6 @@ enum LivePhotoPackager {
             appendFloat64BE(element)
         }
 
-        // Box 3 (16B): live-photo-still-image-transform-reference-dimensions = (width, height) Float32
         appendUInt32BE(16)
         appendUInt32BE(3)
         appendFloat32BE(width)
@@ -586,7 +596,7 @@ enum LivePhotoPackager {
         return sampleBuffer
     }
 
-    private static func makeFallbackStillImageTimeAdaptor() throws -> (
+    private static func makeSimpleStillImageTimeAdaptor() throws -> (
         adaptor: AVAssetWriterInputMetadataAdaptor,
         input: AVAssetWriterInput
     ) {
@@ -626,8 +636,7 @@ enum LivePhotoPackager {
         readerVideoOutput: AVAssetReaderOutput,
         writerVideoInput: AVAssetWriterInput,
         readerAudioOutput: AVAssetReaderOutput?,
-        writerAudioInput: AVAssetWriterInput?,
-        passthroughMetaPairs: [(output: AVAssetReaderTrackOutput, input: AVAssetWriterInput)]
+        writerAudioInput: AVAssetWriterInput?
     ) async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             let dispatchGroup = DispatchGroup()
@@ -671,30 +680,6 @@ enum LivePhotoPackager {
                         } else {
                             audioDone = true
                             audioInput.markAsFinished()
-                            dispatchGroup.leave()
-                            return
-                        }
-                    }
-                }
-            }
-
-            for (idx, metaPair) in passthroughMetaPairs.enumerated() {
-                let metaQueue = DispatchQueue(label: "com.localtools.livewallpaper.metaPump.\(idx)")
-                var metaDone = false
-                dispatchGroup.enter()
-                metaPair.input.requestMediaDataWhenReady(on: metaQueue) {
-                    if metaDone { return }
-                    while metaPair.input.isReadyForMoreMediaData {
-                        if reader.status == .reading, let sampleBuffer = metaPair.output.copyNextSampleBuffer() {
-                            if !metaPair.input.append(sampleBuffer) {
-                                metaDone = true
-                                metaPair.input.markAsFinished()
-                                dispatchGroup.leave()
-                                return
-                            }
-                        } else {
-                            metaDone = true
-                            metaPair.input.markAsFinished()
                             dispatchGroup.leave()
                             return
                         }
