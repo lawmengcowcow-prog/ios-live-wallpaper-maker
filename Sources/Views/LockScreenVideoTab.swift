@@ -14,11 +14,12 @@ struct LockScreenVideoTab: View {
     @State private var videoURL: URL? = nil
     @State private var totalDuration: Double = 0
     @State private var startSeconds: Double = 0
-    @State private var clipDuration: Double = 2.8
+    @State private var clipDuration: Double = 2.7
 
-    @State private var aspectPreset: TargetAspectPreset = .modernFullScreen
+    @State private var aspectPreset: TargetAspectPreset = .standardPortrait
     @State private var scaleMode: ScaleFitMode = .aspectFill
-    @State private var keyFrameAnchor: KeyFrameAnchor = .end
+    @State private var keyFrameAnchor: KeyFrameAnchor = .middle
+    @State private var enableMicroMotion: Bool = true
 
     @State private var player: AVPlayer? = nil
     @State private var previewStopTask: Task<Void, Never>? = nil
@@ -60,9 +61,9 @@ struct LockScreenVideoTab: View {
                     }
                 }
             } header: {
-                Text("1. 選取鎖定畫面影片（轉動態 Live Photo）")
+                Text("1. 選取鎖定畫面影片（V2 原生 HEIC + HEVC 引擎）")
             } footer: {
-                Text("支援 MP4 / MOV。iOS 鎖定畫面僅支援 1.5 ~ 3.0 秒喚醒動態播放，過長片段可在下方滑桿裁切。")
+                Text("注意：若影片中間有「瞬間白光閃爍」或「硬切變身（Jump Cut）」，請在下方裁切滑桿避開跳切瞬間，選取連續運動的 2.0 ~ 2.8 秒段落，以免遭 iOS 光流演算法攔截。")
             }
 
             if let currentURL = videoURL {
@@ -76,7 +77,7 @@ struct LockScreenVideoTab: View {
                         .font(.subheadline)
                     }
                 } else {
-                    Section("2. 預覽與裁切黃金秒數 (1.5 ~ 3.0s)") {
+                    Section("2. 預覽與裁切黃金秒數 (2.0 ~ 3.0s)") {
                         if let activePlayer = player {
                             VideoPlayer(player: activePlayer)
                                 .frame(height: 280)
@@ -136,7 +137,7 @@ struct LockScreenVideoTab: View {
                         }
                     }
 
-                    Section("3. 直向畫面正規化與定格設定") {
+                    Section {
                         Picker("目標解析度", selection: $aspectPreset) {
                             ForEach(TargetAspectPreset.allCases) { preset in
                                 Text(preset.title).tag(preset)
@@ -149,11 +150,17 @@ struct LockScreenVideoTab: View {
                             }
                         }
 
-                        Picker("喚醒後定格幀", selection: $keyFrameAnchor) {
+                        Picker("封面定格幀", selection: $keyFrameAnchor) {
                             ForEach(KeyFrameAnchor.allCases) { anchor in
                                 Text(anchor.title).tag(anchor)
                             }
                         }
+
+                        Toggle("仿手持微運鏡（防靜態背景遭拒）", isOn: $enableMicroMotion)
+                    } header: {
+                        Text("3. 鎖定畫面動態相容性強化")
+                    } footer: {
+                        Text("「仿手持微運鏡」會施加 3% 極平滑呼吸推鏡，解決插畫／特效動畫因背景像素完全靜止而被 iOS 判定無動態效果的問題。")
                     }
 
                     Section {
@@ -167,10 +174,10 @@ struct LockScreenVideoTab: View {
                                 if isExporting {
                                     ProgressView()
                                         .padding(.trailing, 8)
-                                    Text("正在重編碼 30fps 並寫入 Live Photo…")
+                                    Text("正在編碼原生 HEIC + HEVC 與穩定軌…")
                                 } else {
                                     Image(systemName: "livephoto")
-                                    Text("轉為動態 Live Photo 並存入相簿")
+                                    Text("轉為原生級 Live Photo 並存入相簿")
                                         .fontWeight(.semibold)
                                 }
                                 Spacer()
@@ -199,7 +206,7 @@ struct LockScreenVideoTab: View {
             }
 
             if let report = diagnosticReport {
-                Section("診斷報告（請截圖回報）") {
+                Section("匯出自我驗證報告") {
                     Text(report)
                         .font(.system(size: 10, design: .monospaced))
                         .textSelection(.enabled)
@@ -216,7 +223,7 @@ struct LockScreenVideoTab: View {
                             if isCheckingLibrary {
                                 ProgressView()
                             } else {
-                                Label("再檢查相簿內實際儲存的檔案", systemImage: "magnifyingglass")
+                                Label("讀回檢查相簿內實際儲存版本", systemImage: "magnifyingglass")
                             }
                         }
                         .disabled(isCheckingLibrary)
@@ -225,12 +232,12 @@ struct LockScreenVideoTab: View {
                     Button {
                         UIPasteboard.general.string = report
                     } label: {
-                        Label("複製報告文字", systemImage: "doc.on.doc")
+                        Label("複製驗證報告", systemImage: "doc.on.doc")
                     }
                 }
             }
         }
-        .navigationTitle("鎖定畫面 (Live)")
+        .navigationTitle("鎖定畫面 (Live V2)")
         .onChange(of: pickerItem) { _, newItem in
             guard let item = newItem else { return }
             Task {
@@ -254,6 +261,7 @@ struct LockScreenVideoTab: View {
         isLoadingVideo = true
         errorMessage = nil
         statusMessage = nil
+        diagnosticReport = nil
         defer { isLoadingVideo = false }
 
         do {
@@ -271,6 +279,7 @@ struct LockScreenVideoTab: View {
         isLoadingVideo = true
         errorMessage = nil
         statusMessage = nil
+        diagnosticReport = nil
         defer { isLoadingVideo = false }
 
         do {
@@ -307,7 +316,7 @@ struct LockScreenVideoTab: View {
         exportedSourceVideoURL = url
         totalDuration = seconds
         startSeconds = 0
-        clipDuration = min(2.8, max(VideoNormalizer.minLiveDuration, min(VideoNormalizer.maxLiveDuration, seconds)))
+        clipDuration = min(2.7, max(VideoNormalizer.minLiveDuration, min(VideoNormalizer.maxLiveDuration, seconds)))
         player = AVPlayer(url: url)
     }
 
@@ -345,6 +354,7 @@ struct LockScreenVideoTab: View {
         isExporting = true
         errorMessage = nil
         statusMessage = nil
+        diagnosticReport = nil
         previewStopTask?.cancel()
         player?.pause()
         defer { isExporting = false }
@@ -356,7 +366,8 @@ struct LockScreenVideoTab: View {
                 durationSeconds: clipDuration,
                 aspectPreset: aspectPreset,
                 scaleMode: scaleMode,
-                keyFrameAnchor: keyFrameAnchor
+                keyFrameAnchor: keyFrameAnchor,
+                enableMicroMotion: enableMicroMotion
             )
             defer { pair.cleanupTemporaryFiles() }
 
@@ -367,8 +378,9 @@ struct LockScreenVideoTab: View {
 
             let shortID = String(pair.assetIdentifier.prefix(8))
             statusMessage = String(
-                format: "已成功存入系統相簿！（時長 %.2f 秒，配對 ID: %@）請至「設定 > 背景圖片」選取套用。",
+                format: "V2 原生級 HEIC+HEVC Live Photo 已存入相簿！（%.2fs / 定格 %.2fs / ID: %@）請至「設定 > 背景圖片」套用這張最新匯出的項目。",
                 pair.clipDurationSeconds,
+                pair.keyFrameSeconds,
                 shortID
             )
         } catch {

@@ -3,26 +3,26 @@ import Foundation
 
 /// 輸出桌布的目標直向解析度規格
 enum TargetAspectPreset: String, CaseIterable, Identifiable {
-    case modernFullScreen = "modern_9_19_5"
     case standardPortrait = "standard_9_16"
+    case modernFullScreen = "modern_9_19_5"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .modernFullScreen:
-            return "全螢幕 iPhone (1080×2340 / 9:19.5)"
         case .standardPortrait:
-            return "標準直向 (1080×1920 / 9:16)"
+            return "標準直向 1080×1920 (推薦：鎖屏動態相容性最高)"
+        case .modernFullScreen:
+            return "全螢幕比例 1080×2340 (9:19.5)"
         }
     }
 
     var renderSize: CGSize {
         switch self {
-        case .modernFullScreen:
-            return CGSize(width: 1080, height: 2340)
         case .standardPortrait:
             return CGSize(width: 1080, height: 1920)
+        case .modernFullScreen:
+            return CGSize(width: 1080, height: 2340)
         }
     }
 }
@@ -37,7 +37,7 @@ enum ScaleFitMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .aspectFill:
-            return "填滿無黑邊（推薦，避免動態失效）"
+            return "填滿無黑邊（推薦，避免黑邊靜止遭拒）"
         case .aspectFit:
             return "完整保留畫面（上下或左右補黑邊）"
         }
@@ -46,31 +46,31 @@ enum ScaleFitMode: String, CaseIterable, Identifiable {
 
 /// Live Photo 鎖定畫面靜態封面幀（still-image-time）錨點位置
 enum KeyFrameAnchor: String, CaseIterable, Identifiable {
-    case end = "end"
     case middle = "middle"
+    case end = "end"
     case start = "start"
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .end:
-            return "結尾定格（推薦：喚醒播完自然停在末幀）"
         case .middle:
-            return "中段定格（50% 處）"
+            return "中段定格 50%（推薦：iOS 鎖屏動態通過率最高）"
+        case .end:
+            return "後段定格 80%（接近結尾但保留過渡緩衝）"
         case .start:
-            return "開頭定格（起始處）"
+            return "前段定格 20%（接近開頭但保留過渡緩衝）"
         }
     }
 
     var normalizedPosition: Double {
         switch self {
-        case .end:
-            return 0.92
         case .middle:
             return 0.50
+        case .end:
+            return 0.80
         case .start:
-            return 0.05
+            return 0.20
         }
     }
 }
@@ -98,9 +98,9 @@ enum WallpaperMakerError: LocalizedError {
         case .frameExtractionFailed:
             return "擷取高畫質靜態關鍵影格失敗。"
         case .imageEncodingFailed:
-            return "編碼靜態影像或寫入 Apple MakerNote Metadata 失敗。"
+            return "編碼 HEIC 靜態影像或寫入 Apple MakerNote Metadata 失敗。"
         case .metadataCreationFailed:
-            return "建立 QuickTime still-image-time 時間軸格式描述失敗。"
+            return "建立 QuickTime mebx 時間軸格式描述失敗。"
         case .exportWriterFailed(let detail):
             return "封裝動態影片失敗：\(detail)"
         case .photoLibraryPermissionDenied:

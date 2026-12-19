@@ -5,7 +5,7 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-/// 建立經過旋轉校正、直向比例正規化、固定 30fps 與靜音音軌保底的合成管線
+/// 建立經過旋轉校正、直向比例正規化、固定 30fps、靜音音軌保底、微運鏡光流強化與原生 mebx 穩定軌注入的合成管線
 enum VideoNormalizer {
 
     struct NormalizedPipeline {
@@ -13,20 +13,32 @@ enum VideoNormalizer {
         let videoComposition: AVMutableVideoComposition
         let duration: CMTime
         let tempSilentAudioURL: URL?
+        let tempMotionTemplateURL: URL?
+
+        func cleanupTemporaryFiles() {
+            if let silentURL = tempSilentAudioURL {
+                try? FileManager.default.removeItem(at: silentURL)
+            }
+            if let tplURL = tempMotionTemplateURL {
+                try? FileManager.default.removeItem(at: tplURL)
+            }
+        }
     }
 
     /// iOS 鎖定畫面 Live Photo 安全時長上下限（1.5 ~ 3.0 秒）
     static let minLiveDuration: Double = 1.5
     static let maxLiveDuration: Double = 3.0
 
-    /// 建立裁切與直向正規化後的 Composition（自動為無聲影片補齊靜音音軌以防 iOS 拒絕播放動態桌布）
+    /// 建立裁切與直向正規化後的 Composition
     static func buildNormalizedPipeline(
         sourceURL: URL,
         startSeconds: Double,
         requestedDurationSeconds: Double,
         aspectPreset: TargetAspectPreset,
         scaleMode: ScaleFitMode,
-        ensureAudioTrack: Bool
+        ensureAudioTrack: Bool,
+        enableMicroMotion: Bool = false,
+        injectNativeMotionTracks: Bool = false
     ) async throws -> NormalizedPipeline {
         let asset = AVURLAsset(url: sourceURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let assetDuration = try await asset.load(.duration)
@@ -59,7 +71,7 @@ enum VideoNormalizer {
 
         try compVideoTrack.insertTimeRange(timeRange, of: sourceVideoTrack, at: .zero)
 
-        // 處理音訊軌：若原片有音軌則直接裁切插入；若無音軌且需要保底（Live Photo 必備），自動合成靜音 WAV 插入
+        // 1. 處理音訊軌：若原片有音軌則直接裁切插入；若無音軌且需要保底，自動合成靜音 WAV 插入
         var silentWavURL: URL? = nil
         let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
         var audioInserted = false
@@ -96,16 +108,47 @@ enum VideoNormalizer {
             }
         }
 
-        // 讀取原始尺寸與旋轉矩陣，計算無偏移的正向直式縮放平移矩陣
+        // 2. 注入原生 mebx 防手震運動穩定矩陣軌 (Track 0: video-orientation=1, Track 1: live-photo-info)
+        let targetSize = aspectPreset.renderSize
+        var motionTemplateURL: URL? = nil
+        if injectNativeMotionTracks {
+            if let tplURL = try? LivePhotoMotionTemplate.materializePatchedTemplateMOV(
+                width: Int(targetSize.width),
+                height: Int(targetSize.height)
+            ) {
+                motionTemplateURL = tplURL
+                let tplAsset = AVURLAsset(url: tplURL)
+                let tplMetaTracks = (try? await tplAsset.loadTracks(withMediaType: .metadata)) ?? []
+                // 僅取前兩條 (video-orientation 與 live-photo-info)，第 3 條 still-image-time 由 Packager 精準寫入
+                for tplTrack in tplMetaTracks.prefix(2) {
+                    if let tplRange = try? await tplTrack.load(.timeRange),
+                       tplRange.duration > .zero,
+                       let compMeta = composition.addMutableTrack(
+                           withMediaType: .metadata,
+                           preferredTrackID: kCMPersistentTrackID_Invalid
+                       ) {
+                        do {
+                            let srcRange = CMTimeRange(start: .zero, duration: tplRange.duration)
+                            try compMeta.insertTimeRange(srcRange, of: tplTrack, at: .zero)
+                            compMeta.scaleTimeRange(srcRange, toDuration: clipDuration)
+                        } catch {
+                            composition.removeTrack(compMeta)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 讀取原始尺寸與旋轉矩陣，計算無偏移的正向直式縮放平移矩陣（可選線性平滑微推鏡強化全域光流）
         let naturalSize = try await sourceVideoTrack.load(.naturalSize)
         let preferredTransform = try await sourceVideoTrack.load(.preferredTransform)
-        let targetSize = aspectPreset.renderSize
 
-        let finalTransform = computeNormalizedTransform(
+        let startTransform = computeNormalizedTransform(
             naturalSize: naturalSize,
             preferredTransform: preferredTransform,
             targetSize: targetSize,
-            scaleMode: scaleMode
+            scaleMode: scaleMode,
+            extraZoom: 1.000
         )
 
         let instruction = AVMutableVideoCompositionInstruction()
@@ -113,7 +156,23 @@ enum VideoNormalizer {
         instruction.backgroundColor = UIColor.black.cgColor
 
         let layerInstruction = AVMutableVideoCompositionLayerInstruction(assetTrack: compVideoTrack)
-        layerInstruction.setTransform(finalTransform, at: .zero)
+        if enableMicroMotion {
+            // 1.000x -> 1.032x 平滑仿手持微推鏡，確保靜態插畫背景具備全畫面連續光流向量，防止被 PosterBoard 視為靜止圖
+            let endTransform = computeNormalizedTransform(
+                naturalSize: naturalSize,
+                preferredTransform: preferredTransform,
+                targetSize: targetSize,
+                scaleMode: scaleMode,
+                extraZoom: 1.032
+            )
+            layerInstruction.setTransformRamp(
+                fromStart: startTransform,
+                toEnd: endTransform,
+                timeRange: CMTimeRange(start: .zero, duration: clipDuration)
+            )
+        } else {
+            layerInstruction.setTransform(startTransform, at: .zero)
+        }
         instruction.layerInstructions = [layerInstruction]
 
         let videoComposition = AVMutableVideoComposition()
@@ -126,7 +185,8 @@ enum VideoNormalizer {
             composition: composition,
             videoComposition: videoComposition,
             duration: clipDuration,
-            tempSilentAudioURL: silentWavURL
+            tempSilentAudioURL: silentWavURL,
+            tempMotionTemplateURL: motionTemplateURL
         )
     }
 
@@ -138,7 +198,6 @@ enum VideoNormalizer {
     ) throws -> CGImage {
         let generator = AVAssetImageGenerator(asset: composition)
         generator.videoComposition = videoComposition
-        // videoComposition 已完成旋轉與縮放，不可重複套用 track transform
         generator.appliesPreferredTrackTransform = false
         generator.requestedTimeToleranceBefore = .zero
         generator.requestedTimeToleranceAfter = .zero
@@ -147,7 +206,6 @@ enum VideoNormalizer {
         do {
             return try generator.copyCGImage(at: time, actualTime: &actualTime)
         } catch {
-            // 若邊界時間點硬體解碼器無法零容差定位，放寬極小容差重試一次
             generator.requestedTimeToleranceBefore = CMTime(value: 2, timescale: 30)
             generator.requestedTimeToleranceAfter = CMTime(value: 2, timescale: 30)
             do {
@@ -169,7 +227,6 @@ enum VideoNormalizer {
         let duration = try await asset.load(.duration)
         let totalSeconds = max(0.1, CMTimeGetSeconds(duration))
 
-        // 建立涵蓋目標時間點的小段管線（無需補音軌）
         let windowStart = max(0, min(atSeconds - 0.1, max(0, totalSeconds - 0.25)))
         let windowDuration = min(0.5, max(0.1, totalSeconds - windowStart))
         let localOffset = max(0, min(atSeconds - windowStart, windowDuration))
@@ -182,6 +239,7 @@ enum VideoNormalizer {
             scaleMode: scaleMode,
             ensureAudioTrack: false
         )
+        defer { pipeline.cleanupTemporaryFiles() }
 
         let targetTime = CMTime(seconds: localOffset, preferredTimescale: 600)
         return try extractNormalizedCGImage(
@@ -191,7 +249,7 @@ enum VideoNormalizer {
         )
     }
 
-    /// 將高畫質靜態 CGImage 寫入暫存 JPEG 檔案（供主畫面桌布存入相簿）
+    /// 將高畫質靜態 CGImage 寫入暫存 JPEG 檔案（供主畫面靜態桌布存入相簿）
     static func writeHighQualityJPEG(cgImage: CGImage) throws -> URL {
         let outputURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("home_wallpaper_\(UUID().uuidString).jpg")
@@ -219,18 +277,17 @@ enum VideoNormalizer {
 
     // MARK: - Private Helpers
 
-    /// 計算消除任意 preferredTransform 原點偏移後的 Aspect Fill / Aspect Fit 置中矩陣
     private static func computeNormalizedTransform(
         naturalSize: CGSize,
         preferredTransform: CGAffineTransform,
         targetSize: CGSize,
-        scaleMode: ScaleFitMode
+        scaleMode: ScaleFitMode,
+        extraZoom: CGFloat = 1.0
     ) -> CGAffineTransform {
         let transformedRect = CGRect(origin: .zero, size: naturalSize).applying(preferredTransform)
         let orientedWidth = max(1, abs(transformedRect.width))
         let orientedHeight = max(1, abs(transformedRect.height))
 
-        // 先將旋轉後可能跑出負座標的 bounding box 拉回 (0, 0)
         let normalizeOrigin = CGAffineTransform(
             translationX: -transformedRect.origin.x,
             y: -transformedRect.origin.y
@@ -238,26 +295,26 @@ enum VideoNormalizer {
 
         let widthRatio = targetSize.width / orientedWidth
         let heightRatio = targetSize.height / orientedHeight
-        let scale: CGFloat
+        let baseScale: CGFloat
         switch scaleMode {
         case .aspectFill:
-            scale = max(widthRatio, heightRatio)
+            baseScale = max(widthRatio, heightRatio)
         case .aspectFit:
-            scale = min(widthRatio, heightRatio)
+            baseScale = min(widthRatio, heightRatio)
         }
 
-        let scaledWidth = orientedWidth * scale
-        let scaledHeight = orientedHeight * scale
+        let finalScale = baseScale * extraZoom
+        let scaledWidth = orientedWidth * finalScale
+        let scaledHeight = orientedHeight * finalScale
         let dx = (targetSize.width - scaledWidth) / 2.0
         let dy = (targetSize.height - scaledHeight) / 2.0
 
         return preferredTransform
             .concatenating(normalizeOrigin)
-            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(scaleX: finalScale, y: finalScale))
             .concatenating(CGAffineTransform(translationX: dx, y: dy))
     }
 
-    /// 純記憶體合成 44.1kHz 16-bit 單聲道靜音 WAV 暫存檔，避免無音軌影片被 iOS 鎖定畫面拒絕動態效果
     private static func generateSilentWAVFile(durationSeconds: Double) throws -> URL {
         let sampleRate: UInt32 = 44_100
         let numChannels: UInt16 = 1
@@ -275,7 +332,7 @@ enum VideoNormalizer {
         header.append(contentsOf: "WAVE".utf8)
         header.append(contentsOf: "fmt ".utf8)
         withUnsafeBytes(of: UInt32(16).littleEndian) { header.append(contentsOf: $0) }
-        withUnsafeBytes(of: UInt16(1).littleEndian) { header.append(contentsOf: $0) } // PCM = 1
+        withUnsafeBytes(of: UInt16(1).littleEndian) { header.append(contentsOf: $0) }
         withUnsafeBytes(of: numChannels.littleEndian) { header.append(contentsOf: $0) }
         withUnsafeBytes(of: sampleRate.littleEndian) { header.append(contentsOf: $0) }
         withUnsafeBytes(of: byteRate.littleEndian) { header.append(contentsOf: $0) }
